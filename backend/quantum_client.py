@@ -1,4 +1,4 @@
-"""Cliente das APIs da Quantum Commerce. Pronto: não precisa mexer.
+"""Cliente das APIs da Quantum Commerce (grupo-05: inclui approvals e interactions).
 
 Documentação da API: Swagger em https://tool-automation-fiap-production.up.railway.app/docs
 
@@ -8,6 +8,8 @@ Coleções cobertas:
   orders      -> consultar_pedido, consultar_envio
   policies    -> listar_politicas, buscar_politicas, consultar_politica
   refunds     -> consultar_reembolso, criar_reembolso
+  approvals   -> criar_aprovacao, consultar_aprovacao, decidir_aprovacao   (Human-in-the-Loop)
+  interactions-> registrar_interacao, listar_interacoes, consultar_interacao (auditoria)
   kb          -> info_kb, documentos_kb, chunks_kb, secao_kb
   extras      -> buscar_produtos, listar_promocoes, checar_devolucao
 
@@ -22,6 +24,9 @@ Teste no terminal:
     python quantum_client.py email marina.oliveira@example.com
     python quantum_client.py politicas refund
     python quantum_client.py kb
+    python quantum_client.py aprovacao APR-XXXX
+    python quantum_client.py reembolso REF-XXXX
+    python quantum_client.py interacoes CUS-1007
 """
 
 import json
@@ -41,9 +46,13 @@ class NaoEncontrado(LookupError):
     """A API respondeu 404 (pedido, cliente, política ou reembolso inexistente)."""
 
 
-def _cabecalhos() -> dict:
+def _cabecalhos(chave_idempotencia: str | None = None) -> dict:
     # A API não tem autenticação. O X-Lab-Group identifica o grupo nos logs de auditoria.
-    return {"X-Lab-Group": config.QUANTUM_LAB_GROUP}
+    cabecalhos = {"X-Lab-Group": config.QUANTUM_LAB_GROUP}
+    if chave_idempotencia:
+        # Mesma chave = mesma operação: repetir a chamada não deve gerar um segundo registro.
+        cabecalhos["Idempotency-Key"] = chave_idempotencia
+    return cabecalhos
 
 
 def _tratar(resp: httpx.Response):
@@ -97,10 +106,13 @@ def _get(caminho: str, **params):
     return _tratar(resp)
 
 
-def _post(caminho: str, corpo: dict):
+def _post(caminho: str, corpo: dict, chave_idempotencia: str | None = None):
     try:
         resp = httpx.post(
-            f"{config.QUANTUM_API_URL}{caminho}", json=corpo, headers=_cabecalhos(), timeout=TIMEOUT_S
+            f"{config.QUANTUM_API_URL}{caminho}",
+            json=corpo,
+            headers=_cabecalhos(chave_idempotencia),
+            timeout=TIMEOUT_S,
         )
     except httpx.HTTPError:
         anotar("POST", caminho, "sem resposta")
@@ -179,13 +191,79 @@ def consultar_reembolso(refund_id: str) -> dict:
     return _get(f"/refunds/{refund_id}")
 
 
-def criar_reembolso(order_id: str, valor: float, motivo: str, approval_id: str | None = None) -> dict:
+def criar_reembolso(
+    order_id: str,
+    valor: float,
+    motivo: str,
+    approval_id: str | None = None,
+    chave_idempotencia: str | None = None,
+) -> dict:
     """Cria um reembolso. Devolve refund_id, status e amount.
 
     Atenção: escreve na API. Valores acima do limite automático exigem approval_id.
     """
     corpo = {"order_id": order_id, "amount": valor, "reason": motivo, "approval_id": approval_id}
-    return _post("/refunds", corpo)
+    return _post("/refunds", corpo, chave_idempotencia)
+
+
+# ---------------------------------------------------------------- approvals (Human-in-the-Loop)
+
+
+def criar_aprovacao(
+    tipo: str,
+    reference_id: str,
+    motivo: str,
+    valor: float = 0,
+    solicitante: str = "ai-agent",
+    chave_idempotencia: str | None = None,
+) -> dict:
+    """Abre um pedido de aprovação humana. Devolve approval_id e status ("pending").
+
+    tipo: "refund" para cupom/compensação; reference_id: o order_id.
+    """
+    corpo = {
+        "type": tipo,
+        "reference_id": reference_id,
+        "reason": motivo,
+        "requested_by": solicitante,
+        "amount": valor,
+    }
+    return _post("/approvals", corpo, chave_idempotencia)
+
+
+def consultar_aprovacao(approval_id: str) -> dict:
+    """approval_id, type, reference_id, amount, reason, status, decision, comment, decided_by..."""
+    return _get(f"/approvals/{approval_id}")
+
+
+def decidir_aprovacao(approval_id: str, decisao: str, comentario: str = "") -> dict:
+    """Registra a decisão do supervisor: decisao = "approved" ou "rejected"."""
+    return _post(f"/approvals/{approval_id}/decision", {"decision": decisao, "comment": comentario})
+
+
+# ---------------------------------------------------------------- interactions (auditoria)
+
+
+def registrar_interacao(
+    customer_id: str, canal: str, mensagem: str, resposta: str, origem: str = "ai-agent"
+) -> dict:
+    """Registra um atendimento (ou um aviso ao supervisor). Devolve interaction_id e created_at."""
+    corpo = {
+        "customer_id": customer_id,
+        "channel": canal,
+        "message": mensagem,
+        "response": resposta,
+        "source": origem,
+    }
+    return _post("/interactions", corpo)
+
+
+def listar_interacoes(customer_id: str | None = None, limite: int = 20) -> list[dict]:
+    return _get("/interactions", customer_id=customer_id, limit=limite)
+
+
+def consultar_interacao(interaction_id: str) -> dict:
+    return _get(f"/interactions/{interaction_id}")
 
 
 # ---------------------------------------------------------------- knowledge base
@@ -232,6 +310,9 @@ if __name__ == "__main__":
         "email": lambda email: buscar_clientes(email=email),
         "politicas": listar_politicas,
         "kb": lambda: info_kb(),
+        "aprovacao": consultar_aprovacao,
+        "reembolso": consultar_reembolso,
+        "interacoes": lambda customer_id=None: listar_interacoes(customer_id=customer_id),
     }
     if len(sys.argv) < 2 or sys.argv[1] not in comandos:
         print(__doc__.split("Teste no terminal:")[1])

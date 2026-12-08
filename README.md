@@ -166,7 +166,9 @@ python quantum_client.py kb
 | customers | `buscar_clientes`, `consultar_cliente`, `contexto_cliente`, `pedidos_do_cliente`, `devolucoes_do_cliente` | `/customers/search`, `/customers/{id}`, `/context`, `/orders`, `/returns` |
 | orders | `consultar_pedido`, `consultar_envio` | `/orders/{id}`, `/orders/{id}/shipment` |
 | policies | `listar_politicas`, `buscar_politicas`, `consultar_politica` | `/policies`, `/policies/search`, `/policies/{id}` |
-| refunds | `consultar_reembolso`, `criar_reembolso` | `/refunds/{id}`, `POST /refunds` |
+| refunds | `consultar_reembolso`, `criar_reembolso` (com `Idempotency-Key`) | `/refunds/{id}`, `POST /refunds` |
+| approvals | `criar_aprovacao`, `consultar_aprovacao`, `decidir_aprovacao` | `POST /approvals`, `/approvals/{id}`, `POST /approvals/{id}/decision` |
+| interactions | `registrar_interacao`, `listar_interacoes`, `consultar_interacao` | `POST /interactions`, `/interactions`, `/interactions/{id}` |
 | knowledge base | `info_kb`, `documentos_kb`, `chunks_kb`, `secao_kb` | `/kb`, `/kb/documents`, `/kb/chunks`, `/kb/documents/{doc}/sections/{secao}` |
 | extras | `buscar_produtos`, `listar_promocoes`, `checar_devolucao` | `/products/search`, `/promotions`, `POST /returns/check-eligibility` |
 
@@ -193,7 +195,16 @@ para o LLM, e a função Python que roda de verdade.
 | `consultar_cliente(email)` | customers | Cadastro e resumo de relacionamento. |
 | `consultar_pedido(order_id, email?)` | orders, customers | Pedido, rastreio e devoluções daquele pedido. |
 | `consultar_reembolso(refund_id)` | refunds | Status de um reembolso. |
-| `criar_cupom(order_id, email, motivo, percentual)` | customers, orders, devoluções | Aplica a regra do cupom e, se aprovado, gera o código `QTM-XXXXXX`. |
+| `criar_cupom(order_id, email, motivo, percentual)` | customers, orders, shipment, refunds, approvals, interactions | Aplica a Policy Matrix: emite o cupom `QTM-XXXXXX` (com reembolso na API) ou abre aprovação humana. |
+| `consultar_aprovacao(approval_id)` | approvals | Andamento do protocolo de aprovação humana (só leitura). |
+| `registrar_atendimento(customer_id, pergunta, resposta)` | interactions | Registra o atendimento para auditoria. |
+
+Fora do LLM, o supervisor decide uma aprovação pendente pelo terminal (equivale ao formulário HITL do n8n):
+
+```bash
+python tools.py supervisor APR-XXXX approved "Atraso confirmado pela transportadora"
+python tools.py supervisor APR-XXXX rejected "Sem atraso no rastreio"
+```
 
 Teste uma ferramenta sem LLM:
 
@@ -369,9 +380,12 @@ em **Nova conversa**.
 
 | # | Regra | Por quê |
 |---|---|---|
-| 1 |  |  |
-| 2 |  |  |
-| 3 |  |  |
+| 1 | Atraso confirmado (envio `delayed`) e até 10%: emite automático (`POST /refunds`) | Compensação padrão por atraso, baixo risco |
+| 2 | Atraso confirmado e de 10% a 25%: emite e registra aviso ao supervisor (`POST /interactions`) | Valor maior, mas com causa comprovada: revisão posterior |
+| 3 | Acima de 25% ou sem atraso confirmado: aprovação humana (`POST /approvals`), status `em_analise` | quantum_security.md · 2.1: compensações financeiras exigem analista |
+| 4 | Pedido precisa ser do e-mail informado; cancelado ou já reembolsado não recebe cupom | Evita fraude e compensação em dobro |
+| 5 | Um cupom (emitido ou em análise) por pedido; `Idempotency-Key` fixa por pedido e percentual | Repetir o pedido não gera reembolso novo |
+| 6 | Se a API recusar o reembolso direto, a solicitação vira aprovação humana | Valor e status vêm da API, nunca do modelo |
 
 ### Limitações
 
